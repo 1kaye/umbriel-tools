@@ -1,0 +1,13 @@
+[Unit]
+Description=Umbriel external monitor ghost-disconnect watcher (I2C EDID + DRM)
+PartOf=umbriel-session.target
+After=umbriel-session.target
+
+[Service]
+Type=simple
+ExecStart=/home/ikaye/.local/bin/umbriel-monitor-watch
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=umbriel-session.target
