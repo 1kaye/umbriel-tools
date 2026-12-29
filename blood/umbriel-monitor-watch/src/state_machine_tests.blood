@@ -1,0 +1,576 @@
+namespace monwatch.state_machine_tests
+
+@derive(Copy, Eq)
+priv struct SimWorld {
+    sysfs_conn: bool
+    enabled_on: bool
+    drm_code: i32
+    i2c_bus_active: i32
+    i2c_mode: i32
+    i2c_edid: u64
+    ddc_bus: i32
+    probed_non_gpu_count: u32
+    i2c_probe_count: u32
+    drm_probe_count: u32
+    kill_calls: u32
+    unset_pos_calls: u32
+    set_dis_calls: u32
+    unset_en_calls: u32
+    sleep_ms_total: u32
+    clear_on_drm: bool
+    enable_on_first_unset: bool
+    enable_on_pulse_unset: bool
+    saw_pulse_disable: bool
+}
+
+priv fn sim_world_default() -> SimWorld {
+    SimWorld {
+        sysfs_conn: true,
+        enabled_on: true,
+        drm_code: 1,
+        i2c_bus_active: 6,
+        i2c_mode: 1,
+        i2c_edid: 0x0000_0001_0981_2f05,
+        ddc_bus: -1,
+        probed_non_gpu_count: 0,
+        i2c_probe_count: 0,
+        drm_probe_count: 0,
+        kill_calls: 0,
+        unset_pos_calls: 0,
+        set_dis_calls: 0,
+        unset_en_calls: 0,
+        sleep_ms_total: 0,
+        clear_on_drm: false,
+        enable_on_first_unset: true,
+        enable_on_pulse_unset: true,
+        saw_pulse_disable: false,
+    }
+}
+
+priv layer FakeHw(world: std.cell.Cell<SimWorld>): monwatch.state_machine.MonitorHw {
+    fn discover_connectors() -> Vec<monwatch.types.DiscoveredConn> {
+        let w = world.get()
+        let out = Vec.with_capacity<monwatch.types.DiscoveredConn>(1)
+        out.push(monwatch.types.DiscoveredConn {
+            name: "HDMI-A-1",
+            card_name: "card0",
+            card_path: "/dev/dri/card0",
+            sys_conn: "/sys/class/drm/card0-HDMI-A-1",
+            conn_id: 773,
+            connected: w.sysfs_conn,
+            has_edid: w.sysfs_conn,
+            edid: monwatch.types.EdidPrefix { id_u64: w.i2c_edid },
+        })
+        out
+    }
+
+    fn ddc_symlink_bus(_sys_conn: str) -> Option<i32> {
+        let w = world.get()
+        if w.ddc_bus >= 0 { .Some(w.ddc_bus) } else { .None }
+    }
+
+    fn gpu_i2c_buses(_card_name: str) -> Vec<i32> {
+        let out = Vec.with_capacity<i32>(2)
+        out.push(5)
+        out.push(6)
+        out
+    }
+
+    fn all_i2c_buses() -> Vec<i32> {
+        let out = Vec.with_capacity<i32>(7)
+        for i in 0..7 {
+            out.push(i.to_i32())
+        }
+        out
+    }
+
+    fn sysfs_is_enabled_and_on(mut _mon: monwatch.types.ExtMon) -> bool {
+        world.get().enabled_on
+    }
+
+    fn sysfs_is_connected(mut _mon: monwatch.types.ExtMon) -> bool {
+        world.get().sysfs_conn
+    }
+
+    fn drm_probe(mut _mon: monwatch.types.ExtMon) -> monwatch.types.DrmConn {
+        let w = world.get()
+        w.drm_probe_count += 1
+        if w.clear_on_drm && w.drm_code == 2 {
+            w.enabled_on = false
+        }
+        world.set(w)
+        monwatch.types.drm_conn_from_code(w.drm_code)
+    }
+
+    fn i2c_probe_id4(mut _mon: monwatch.types.ExtMon, bus: i32, expected: monwatch.types.EdidPrefix) -> monwatch.types.ProbeResult {
+        let w = world.get()
+        w.i2c_probe_count += 1
+        if bus != 5 && bus != 6 {
+            w.probed_non_gpu_count += 1
+        }
+        world.set(w)
+        if bus != w.i2c_bus_active {
+            return monwatch.types.ProbeResult.Absent
+        }
+        if w.i2c_mode == -1 {
+            return monwatch.types.ProbeResult.Indeterminate
+        }
+        if w.i2c_mode == 0 {
+            return monwatch.types.ProbeResult.Absent
+        }
+        if (w.i2c_edid & 0xffff_ffff) == (expected.id_u64 & 0xffff_ffff) {
+            monwatch.types.ProbeResult.Alive
+        } else {
+            monwatch.types.ProbeResult.Absent
+        }
+    }
+
+    fn i2c_probe_id8(mut _mon: monwatch.types.ExtMon, bus: i32, expected: monwatch.types.EdidPrefix) -> monwatch.types.ProbeResult {
+        let w = world.get()
+        w.i2c_probe_count += 1
+        if bus != 5 && bus != 6 {
+            w.probed_non_gpu_count += 1
+        }
+        world.set(w)
+        if bus != w.i2c_bus_active {
+            return monwatch.types.ProbeResult.Absent
+        }
+        if w.i2c_mode == -1 {
+            return monwatch.types.ProbeResult.Indeterminate
+        }
+        if w.i2c_mode == 0 {
+            return monwatch.types.ProbeResult.Absent
+        }
+        if w.i2c_edid == expected.id_u64 {
+            monwatch.types.ProbeResult.Alive
+        } else {
+            monwatch.types.ProbeResult.Absent
+        }
+    }
+
+    fn i2c_probe_header16(mut _mon: monwatch.types.ExtMon, bus: i32) -> (monwatch.types.ProbeResult, Option<monwatch.types.EdidPrefix>) {
+        let w = world.get()
+        w.i2c_probe_count += 1
+        if bus != 5 && bus != 6 {
+            w.probed_non_gpu_count += 1
+        }
+        world.set(w)
+        if bus != w.i2c_bus_active {
+            return (monwatch.types.ProbeResult.Absent, .None)
+        }
+        if w.i2c_mode == -1 {
+            return (monwatch.types.ProbeResult.Indeterminate, .None)
+        }
+        if w.i2c_mode == 0 {
+            return (monwatch.types.ProbeResult.Absent, .None)
+        }
+        (monwatch.types.ProbeResult.Alive, .Some(monwatch.types.EdidPrefix { id_u64: w.i2c_edid }))
+    }
+
+    fn close_mon_fds(mut _mon: monwatch.types.ExtMon) {}
+}
+
+priv layer FakeCmd(world: std.cell.Cell<SimWorld>): monwatch.state_machine.CmdRunner {
+    fn kill_wl_mirror() -> i32 {
+        let w = world.get()
+        w.kill_calls += 1
+        world.set(w)
+        0
+    }
+
+    fn unset_output_position(_name: str) -> i32 {
+        let w = world.get()
+        w.unset_pos_calls += 1
+        world.set(w)
+        0
+    }
+
+    fn set_output_disabled(_name: str) -> i32 {
+        let w = world.get()
+        w.set_dis_calls += 1
+        w.enabled_on = false
+        w.saw_pulse_disable = true
+        world.set(w)
+        0
+    }
+
+    fn unset_output_enabled(_name: str) -> i32 {
+        let w = world.get()
+        w.unset_en_calls += 1
+        if w.enable_on_first_unset {
+            w.enabled_on = true
+        } else if w.enable_on_pulse_unset && w.saw_pulse_disable {
+            w.enabled_on = true
+        }
+        world.set(w)
+        0
+    }
+
+    fn sleep_ms(ms: u32) {
+        let w = world.get()
+        w.sleep_ms_total += ms
+        world.set(w)
+    }
+}
+
+priv layer SilentLog: monwatch.state_machine.WatchLog {
+    fn info(_msg: str) {}
+}
+
+test "parse_i2c_bus_name_strict_rejects_atoi_bugs" {
+    assert monwatch.protocol.parse_i2c_bus_name("i2c-0") == .Some(0)
+    assert monwatch.protocol.parse_i2c_bus_name("i2c-6") == .Some(6)
+    assert monwatch.protocol.parse_i2c_bus_name("i2c-128") == .Some(128)
+    assert monwatch.protocol.parse_i2c_bus_name("i2c-foo") == .None
+    assert monwatch.protocol.parse_i2c_bus_name("i2c-") == .None
+    assert monwatch.protocol.parse_i2c_bus_name("i2c--1") == .None
+    assert monwatch.protocol.parse_i2c_bus_name("i2c-6abc") == .None
+    assert monwatch.protocol.parse_i2c_bus_name("i2c-999999999") == .None
+    assert monwatch.protocol.parse_i2c_bus_name("usb-0") == .None
+}
+
+test "parse_drm_entry_filters_internal_connectors" {
+    let ok = monwatch.protocol.parse_drm_entry("card0-HDMI-A-1")
+    assert ok is .Some(_)
+    if ok is .Some(de) {
+        assert de.card_name == "card0"
+        assert de.conn_name == "HDMI-A-1"
+    }
+    assert monwatch.protocol.parse_drm_entry("card1-eDP-1") is .None
+    assert monwatch.protocol.parse_drm_entry("card0-LVDS-1") is .None
+    assert monwatch.protocol.parse_drm_entry("card0-DSI-1") is .None
+    assert monwatch.protocol.parse_drm_entry("card0-Writeback-1") is .None
+    assert monwatch.protocol.parse_drm_entry("renderD128") is .None
+    assert monwatch.protocol.parse_drm_entry("card0-") is .None
+    assert monwatch.protocol.parse_drm_entry("cardX-HDMI-A-1") is .None
+}
+
+test "parse_i2c_from_symlink" {
+    assert monwatch.protocol.parse_i2c_from_symlink("../../../../i2c-6") == .Some(6)
+    assert monwatch.protocol.parse_i2c_from_symlink("i2c-12") == .Some(12)
+    assert monwatch.protocol.parse_i2c_from_symlink("../../i2c-bad") == .None
+    assert monwatch.protocol.parse_i2c_from_symlink("") == .None
+}
+
+test "edid_prefix_and_matching" {
+    let raw: [u8; 16] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x05, 0x2f, 0x81, 0x09, 0x01, 0x00, 0x00, 0x00]
+    let parsed = monwatch.protocol.parse_edid_prefix(raw)
+    assert parsed is .Some(_)
+    if parsed is .Some(ep) {
+        assert ep.id_u64 == 0x0000_0001_0981_2f05
+        let id4: [u8; 4] = [0x05, 0x2f, 0x81, 0x09]
+        let bad4: [u8; 4] = [0x05, 0x2f, 0x81, 0x08]
+        assert monwatch.protocol.edid_matches_id4(ep, id4)
+        assert !monwatch.protocol.edid_matches_id4(ep, bad4)
+        let id8: [u8; 8] = [0x05, 0x2f, 0x81, 0x09, 0x01, 0x00, 0x00, 0x00]
+        let diff_serial: [u8; 8] = [0x05, 0x2f, 0x81, 0x09, 0x02, 0x00, 0x00, 0x00]
+        assert monwatch.protocol.edid_matches_id8(ep, id8)
+        assert !monwatch.protocol.edid_matches_id8(ep, diff_serial)
+    }
+    let bad_magic: [u8; 16] = [0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x05, 0x2f, 0x81, 0x09, 0x01, 0x00, 0x00, 0x00]
+    assert monwatch.protocol.parse_edid_prefix(bad_magic) is .None
+}
+
+test "uevent_parser_handles_drm_and_non_drm" {
+    let drm_pkt: [u8] = "change@/devices/pci0000:00/drm/card0\0ACTION=change\0SUBSYSTEM=drm\0SEQNUM=1\0"
+    let hotplug_pkt: [u8] = "change@/devices/gpu\0HOTPLUG=1\0"
+    let usb_pkt: [u8] = "add@/devices/usb1\0SUBSYSTEM=usb\0DEVTYPE=usb_device\0"
+    let empty: [u8; 0] = []
+    assert monwatch.protocol.uevent_is_drm(drm_pkt)
+    assert monwatch.protocol.uevent_is_drm(hotplug_pkt)
+    assert !monwatch.protocol.uevent_is_drm(usb_pkt)
+    assert !monwatch.protocol.uevent_is_drm(empty)
+}
+
+priv fn check_gpu_scoped_bind(world: std.cell.Cell<SimWorld>) {
+    provide { FakeHw(world), FakeCmd(world), SilentLog } {
+        let st = monwatch.state_machine.watch_state_new()
+        monwatch.state_machine.scan_and_bind(mut st)
+        assert st.mons.len() == 1
+        assert st.mons[0].i2c_bus == 6
+        assert st.mons[0].just_verified_i2c
+        let w = world.get()
+        assert w.probed_non_gpu_count == 0
+        assert w.i2c_probe_count == 2
+    }
+}
+
+test "gpu_scoped_bind_never_touches_smbus_or_other_gpu" {
+    let world = std.cell.Cell.new(sim_world_default())
+    check_gpu_scoped_bind(world)
+}
+
+priv fn check_ddc_symlink_bind(world: std.cell.Cell<SimWorld>) {
+    provide { FakeHw(world), FakeCmd(world), SilentLog } {
+        let st = monwatch.state_machine.watch_state_new()
+        monwatch.state_machine.scan_and_bind(mut st)
+        assert st.mons[0].i2c_bus == 6
+        let w = world.get()
+        assert w.i2c_probe_count == 1
+        assert w.probed_non_gpu_count == 0
+    }
+}
+
+test "ddc_symlink_binds_in_single_probe" {
+    let init = sim_world_default()
+    init.ddc_bus = 6
+    let world = std.cell.Cell.new(init)
+    check_ddc_symlink_bind(world)
+}
+
+priv fn check_ghost_hysteresis(world: std.cell.Cell<SimWorld>) {
+    provide { FakeHw(world), FakeCmd(world), SilentLog } {
+        let st = monwatch.state_machine.watch_state_new()
+        monwatch.state_machine.scan_and_bind(mut st)
+
+        let w = world.get()
+        w.i2c_mode = 0
+        world.set(w)
+
+        let t1 = monwatch.state_machine.step_tick(mut st)
+        assert st.mons[0].miss_count == 1
+        assert !st.mons[0].ghost_disabled
+        assert t1.timeout_ms == 250
+
+        let t2 = monwatch.state_machine.step_tick(mut st)
+        assert st.mons[0].miss_count == 2
+        assert !st.mons[0].ghost_disabled
+        assert t2.timeout_ms == 250
+
+        w = world.get()
+        w.i2c_mode = -1
+        world.set(w)
+        for _ in 0..20 {
+            let _ = monwatch.state_machine.step_tick(mut st)
+            assert st.mons[0].miss_count == 2
+            assert !st.mons[0].ghost_disabled
+        }
+
+        w = world.get()
+        w.i2c_mode = 1
+        world.set(w)
+        let ok_t = monwatch.state_machine.step_tick(mut st)
+        assert st.mons[0].miss_count == 0
+        assert ok_t.timeout_ms == 2000
+
+        w = world.get()
+        w.i2c_mode = 0
+        w.drm_code = 1
+        world.set(w)
+        let _ = monwatch.state_machine.step_tick(mut st)
+        let _ = monwatch.state_machine.step_tick(mut st)
+        let _ = monwatch.state_machine.step_tick(mut st)
+
+        assert st.mons[0].ghost_disabled
+        assert st.mons[0].miss_count == 0
+        let fin = world.get()
+        assert fin.kill_calls == 1
+        assert fin.unset_pos_calls == 1
+        assert fin.set_dis_calls == 1
+        assert fin.sleep_ms_total == 0
+    }
+}
+
+test "ghost_disconnect_hysteresis_and_zero_wasted_drm_sleep" {
+    let world = std.cell.Cell.new(sim_world_default())
+    check_ghost_hysteresis(world)
+}
+
+priv fn check_drm_native_clear(world: std.cell.Cell<SimWorld>) {
+    provide { FakeHw(world), FakeCmd(world), SilentLog } {
+        let st = monwatch.state_machine.watch_state_new()
+        monwatch.state_machine.scan_and_bind(mut st)
+
+        let w = world.get()
+        w.i2c_mode = 0
+        world.set(w)
+
+        let _ = monwatch.state_machine.step_tick(mut st)
+        let _ = monwatch.state_machine.step_tick(mut st)
+        let _ = monwatch.state_machine.step_tick(mut st)
+
+        assert !st.mons[0].ghost_disabled
+        let fin = world.get()
+        assert fin.set_dis_calls == 0
+        assert fin.kill_calls == 0
+        assert fin.sleep_ms_total == 0
+    }
+}
+
+test "drm_native_clear_skips_umbriel_disable" {
+    let init = sim_world_default()
+    init.drm_code = 2
+    init.clear_on_drm = true
+    let world = std.cell.Cell.new(init)
+    check_drm_native_clear(world)
+}
+
+priv fn check_replug_pulse(world: std.cell.Cell<SimWorld>) {
+    provide { FakeHw(world), FakeCmd(world), SilentLog } {
+        let st = monwatch.state_machine.watch_state_new()
+        monwatch.state_machine.scan_and_bind(mut st)
+        st.mons[0].ghost_disabled = true
+
+        let w = world.get()
+        w.enabled_on = false
+        w.i2c_mode = 1
+        w.i2c_edid = 0x0000_0002_1122_3344
+        w.saw_pulse_disable = false
+        world.set(w)
+
+        let t1 = monwatch.state_machine.step_tick(mut st)
+        assert st.mons[0].ghost_disabled
+        assert st.mons[0].replug_hits == 1
+        assert t1.timeout_ms == 250
+
+        let _ = monwatch.state_machine.step_tick(mut st)
+        assert !st.mons[0].ghost_disabled
+        assert st.mons[0].edid.id_u64 == 0x0000_0002_1122_3344
+        let fin = world.get()
+        assert fin.unset_en_calls == 2
+        assert fin.set_dis_calls == 1
+    }
+}
+
+test "replug_hysteresis_and_pulse_recovery" {
+    let init = sim_world_default()
+    init.enable_on_first_unset = false
+    init.enable_on_pulse_unset = true
+    let world = std.cell.Cell.new(init)
+    check_replug_pulse(world)
+}
+
+priv fn check_self_heal(world: std.cell.Cell<SimWorld>) {
+    provide { FakeHw(world), FakeCmd(world), SilentLog } {
+        let st = monwatch.state_machine.watch_state_new()
+        monwatch.state_machine.scan_and_bind(mut st)
+
+        let w = world.get()
+        w.enabled_on = false
+        w.sysfs_conn = true
+        w.i2c_mode = 1
+        w.drm_code = 1
+        world.set(w)
+
+        st.burst_ticks = 6
+        let t1 = monwatch.state_machine.step_tick(mut st)
+        assert st.mons[0].ghost_disabled
+        assert st.mons[0].replug_hits == 1
+        assert t1.timeout_ms == 250
+
+        let _ = monwatch.state_machine.step_tick(mut st)
+        assert !st.mons[0].ghost_disabled
+        assert world.get().enabled_on
+    }
+}
+
+test "self_heal_on_burst_uevent" {
+    let world = std.cell.Cell.new(sim_world_default())
+    check_self_heal(world)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_hot_tick_budgeted(mut st: monwatch.state_machine.WatchState) -> monwatch.types.TickSummary needs { monwatch.state_machine.MonitorHw, monwatch.state_machine.CmdRunner, monwatch.state_machine.WatchLog } {
+    monwatch.state_machine.step_tick(mut st)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_hot_parsers_budgeted(pkt: [u8], edid: [u8]) -> bool {
+    let is_drm = monwatch.protocol.uevent_is_drm(pkt)
+    let p = monwatch.protocol.parse_edid_prefix(edid)
+    let b = monwatch.protocol.parse_i2c_bus_name("i2c-6")
+    is_drm && (p is .Some(_)) && (b == .Some(6))
+}
+
+priv fn check_zero_alloc_hot_tick(world: std.cell.Cell<SimWorld>) {
+    provide { FakeHw(world), FakeCmd(world), SilentLog } {
+        let st = monwatch.state_machine.watch_state_new()
+        monwatch.state_machine.scan_and_bind(mut st)
+
+        for _ in 0..20 {
+            let s = run_hot_tick_budgeted(mut st)
+            assert s.any_active
+            assert s.timeout_ms == 2000
+        }
+    }
+}
+
+test "zero_alloc_hot_tick_and_parsers_budget" {
+    let world = std.cell.Cell.new(sim_world_default())
+    check_zero_alloc_hot_tick(world)
+    let pkt: [u8] = "change@/devices/pci/drm/card0\0SUBSYSTEM=drm\0HOTPLUG=1\0"
+    let raw: [u8; 16] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x05, 0x2f, 0x81, 0x09, 0x01, 0x00, 0x00, 0x00]
+    assert run_hot_parsers_budgeted(pkt, raw)
+}
+
+priv fn run_prop_invariants(world: std.cell.Cell<SimWorld>, mut t: std.Tape) {
+    provide { FakeHw(world), FakeCmd(world), SilentLog } {
+        let st = monwatch.state_machine.watch_state_new()
+        monwatch.state_machine.scan_and_bind(mut st)
+
+        for _ in 0..40 {
+            let act = t.pick(8)
+            let w = world.get()
+            if act == 0 {
+                w.i2c_mode = 1
+            } else if act == 1 {
+                w.i2c_mode = 0
+            } else if act == 2 {
+                w.i2c_mode = -1
+            } else if act == 3 {
+                w.drm_code = 1
+            } else if act == 4 {
+                w.drm_code = 2
+            } else if act == 5 {
+                w.sysfs_conn = !w.sysfs_conn
+            } else if act == 6 {
+                st.burst_ticks = 6
+            } else {
+                w.enable_on_first_unset = !w.enable_on_first_unset
+            }
+            let prev_miss = st.mons[0].miss_count
+            let was_ghost = st.mons[0].ghost_disabled
+            let prev_dis_calls = w.set_dis_calls
+            world.set(w)
+
+            let summary = monwatch.state_machine.step_tick(mut st)
+
+            assert summary.timeout_ms == -1
+                || summary.timeout_ms == 250
+                || summary.timeout_ms == 1500
+                || summary.timeout_ms == 2000
+            assert st.mons[0].miss_count < 3
+            assert st.mons[0].replug_hits < 2
+            if !was_ghost && w.i2c_mode == -1 {
+                assert st.mons[0].miss_count <= prev_miss
+                assert world.get().set_dis_calls == prev_dis_calls
+            }
+        }
+    }
+}
+
+test "prop_state_machine_invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let world = std.cell.Cell.new(sim_world_default())
+    run_prop_invariants(world, mut t)
+}
+
+test "fuzz_uevent_and_edid_parsers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n = t.pick(96)
+    let buf = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        buf.push(t.pick(256).to_u8())
+    }
+    let is_drm = monwatch.protocol.uevent_is_drm(buf)
+    if buf.len() == 0 {
+        assert !is_drm
+    }
+    let parsed = monwatch.protocol.parse_edid_prefix(buf)
+    let should_match = buf.len() >= 16 && monwatch.protocol.has_edid_magic(buf)
+    assert (parsed is .Some(_)) == should_match
+    if parsed is .Some(ep) {
+        assert monwatch.protocol.edid_matches_id4(ep, buf[8..12])
+        assert monwatch.protocol.edid_matches_id8(ep, buf[8..16])
+    }
+}

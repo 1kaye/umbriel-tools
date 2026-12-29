@@ -1,0 +1,122 @@
+namespace monwatch.types
+
+@derive(Copy, Eq, Show)
+pub enum ProbeResult {
+    Alive
+    Absent
+    Indeterminate
+}
+
+@derive(Copy, Eq, Show)
+pub enum DrmConn {
+    Connected
+    Disconnected
+    Unknown
+    Error
+}
+
+pub fn drm_conn_from_code(code: i32) -> DrmConn {
+    match code {
+        1 => DrmConn.Connected
+        2 => DrmConn.Disconnected
+        3 => DrmConn.Unknown
+        _ => DrmConn.Error
+    }
+}
+
+pub fn drm_conn_to_code(c: DrmConn) -> i32 {
+    match c {
+        .Connected => 1
+        .Disconnected => 2
+        .Unknown => 3
+        .Error => -1
+    }
+}
+
+pub fn probe_result_to_code(r: ProbeResult) -> i32 {
+    match r {
+        .Alive => 1
+        .Absent => 0
+        .Indeterminate => -1
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EdidPrefix {
+    pub id_u64: u64
+}
+
+pub struct ExtMon {
+    pub name: str
+    pub card_name: str
+    pub card_path: str
+    pub sys_conn: str
+    pub conn_id: u32
+    pub i2c_bus: i32
+    pub has_edid: bool
+    pub edid: EdidPrefix
+    pub miss_count: u32
+    pub replug_hits: u32
+    pub ghost_disabled: bool
+    pub just_verified_i2c: bool
+    pub fd_status: i32
+    pub fd_enabled: i32
+    pub fd_dpms: i32
+    pub fd_card: i32
+    pub fd_i2c: i32
+    pub fd_i2c_bus: i32
+}
+
+pub fn ext_mon_from_discovered(conn: DiscoveredConn) -> ExtMon {
+    ExtMon {
+        name: conn.name.clone(),
+        card_name: conn.card_name.clone(),
+        card_path: conn.card_path.clone(),
+        sys_conn: conn.sys_conn.clone(),
+        conn_id: conn.conn_id,
+        i2c_bus: -1,
+        has_edid: false,
+        edid: EdidPrefix { id_u64: 0 },
+        miss_count: 0,
+        replug_hits: 0,
+        ghost_disabled: false,
+        just_verified_i2c: false,
+        fd_status: -1,
+        fd_enabled: -1,
+        fd_dpms: -1,
+        fd_card: -1,
+        fd_i2c: -1,
+        fd_i2c_bus: -1,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TickSummary {
+    pub any_active: bool
+    pub any_ghost: bool
+    pub need_fast: bool
+    pub timeout_ms: i32
+}
+
+@derive(std.Json)
+pub struct ProbeReport {
+    pub name: str
+    pub card: str
+    pub conn_id: u32
+    pub sysfs_conn: bool
+    pub enabled_on: bool
+    pub i2c_bus: i32
+    pub i2c_edid: i32
+    pub drm_conn: i32
+}
+
+pub struct DiscoveredConn {
+    pub name: str
+    pub card_name: str
+    pub card_path: str
+    pub sys_conn: str
+    pub conn_id: u32
+    pub connected: bool
+    pub has_edid: bool
+    pub edid: EdidPrefix
+}

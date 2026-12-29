@@ -1,0 +1,28 @@
+Package {
+    name: "monwatch",
+    version: "0.1.0",
+    entry: "monwatch.main.main",
+    ffi: Ffi {
+        symbols: [
+            "mw_open_ro",
+            "mw_open_rw",
+            "mw_close",
+            "mw_pread_trimmed",
+            "mw_pread_raw",
+            "mw_i2c_read_fd",
+            "mw_drm_probe_fd",
+            "mw_open_uevent_fd",
+            "mw_recv_nonblock",
+            "mw_open_signalfd",
+            "mw_poll_two",
+            "mw_run_cmd_timeout",
+            "mw_sleep_ms",
+            "mw_readlink",
+            "mw_malloc_trim",
+            "mw_monotonic_ns",
+        ],
+        linux: Link {
+            c_sources: ["vendor/monwatch_sys.c"],
+        },
+    },
+}

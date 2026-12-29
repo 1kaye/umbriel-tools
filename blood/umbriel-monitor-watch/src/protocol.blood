@@ -1,0 +1,202 @@
+namespace monwatch.protocol
+
+pub fn is_internal_connector(name: str) -> bool {
+    name.starts_with("eDP")
+        || name.starts_with("LVDS")
+        || name.starts_with("DSI")
+        || name.starts_with("Writeback")
+}
+
+pub struct DrmEntryName {
+    pub card_name: str
+    pub conn_name: str
+}
+
+pub fn parse_drm_entry(entry: str) -> Option<DrmEntryName> {
+    if !entry.starts_with("card") {
+        return .None
+    }
+    let dash = try { entry.find("-")? } catch { NotFound { .. } => return .None }
+    if dash <= 4 || dash + 1 >= entry.len() {
+        return .None
+    }
+    let b: [u8] = entry
+    for i in 4..dash {
+        let ch = b[i]
+        if ch < '0' || ch > '9' {
+            return .None
+        }
+    }
+    let card_name = entry[0..dash].clone()
+    let conn_name = entry[dash + 1..entry.len()].clone()
+    if is_internal_connector(conn_name) {
+        return .None
+    }
+    .Some(DrmEntryName { card_name, conn_name })
+}
+
+pub fn parse_i2c_bus_name(name: str) -> Option<i32> {
+    if !name.starts_with("i2c-") || name.len() <= 4 {
+        return .None
+    }
+    let b: [u8] = name
+    let acc: u64 = 0
+    for i in 4..b.len() {
+        let ch = b[i]
+        if ch < '0' || ch > '9' {
+            return .None
+        }
+        acc = acc * 10 + (ch - '0').to_u64()
+        if acc > 65535 {
+            return .None
+        }
+    }
+    .Some(acc.to_i32())
+}
+
+pub fn parse_i2c_from_symlink(target: str) -> Option<i32> {
+    let b: [u8] = target
+    let n = b.len()
+    if n == 0 {
+        return .None
+    }
+    let start: u64 = 0
+    for i in 0..n {
+        if b[i] == '/' && i + 1 < n {
+            start = i + 1
+        }
+    }
+    parse_i2c_bus_name(target[start..n])
+}
+
+pub fn has_edid_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 8 {
+        return false
+    }
+    bytes[0] == 0x00
+        && bytes[1] == 0xff
+        && bytes[2] == 0xff
+        && bytes[3] == 0xff
+        && bytes[4] == 0xff
+        && bytes[5] == 0xff
+        && bytes[6] == 0xff
+        && bytes[7] == 0x00
+}
+
+pub fn pack_u64_le(bytes: [u8], offset: u64) -> u64 {
+    bytes[offset].to_u64()
+        | (bytes[offset + 1].to_u64() << 8)
+        | (bytes[offset + 2].to_u64() << 16)
+        | (bytes[offset + 3].to_u64() << 24)
+        | (bytes[offset + 4].to_u64() << 32)
+        | (bytes[offset + 5].to_u64() << 40)
+        | (bytes[offset + 6].to_u64() << 48)
+        | (bytes[offset + 7].to_u64() << 56)
+}
+
+pub fn pack_u32_le(bytes: [u8], offset: u64) -> u32 {
+    bytes[offset].to_u32()
+        | (bytes[offset + 1].to_u32() << 8)
+        | (bytes[offset + 2].to_u32() << 16)
+        | (bytes[offset + 3].to_u32() << 24)
+}
+
+pub fn parse_edid_prefix(bytes: [u8]) -> Option<monwatch.types.EdidPrefix> {
+    if bytes.len() < 16 || !has_edid_magic(bytes) {
+        return .None
+    }
+    .Some(monwatch.types.EdidPrefix { id_u64: pack_u64_le(bytes, 8) })
+}
+
+pub fn edid_id4(prefix: monwatch.types.EdidPrefix) -> u32 {
+    (prefix.id_u64 & 0xffff_ffff).to_u32()
+}
+
+pub fn edid_matches_id4(prefix: monwatch.types.EdidPrefix, raw4: [u8]) -> bool {
+    if raw4.len() < 4 {
+        return false
+    }
+    edid_id4(prefix) == pack_u32_le(raw4, 0)
+}
+
+pub fn edid_matches_id8(prefix: monwatch.types.EdidPrefix, raw8: [u8]) -> bool {
+    if raw8.len() < 8 {
+        return false
+    }
+    prefix.id_u64 == pack_u64_le(raw8, 0)
+}
+
+priv fn slice_eq(buf: [u8], start: u64, end: u64, target: [u8]) -> bool {
+    let len = end - start
+    if len != target.len() {
+        return false
+    }
+    for i in 0..len {
+        if buf[start + i] != target[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_contains(buf: [u8], start: u64, end: u64, needle: [u8]) -> bool {
+    let nlen = needle.len()
+    if nlen == 0 || end < start || (end - start) < nlen {
+        return false
+    }
+    let last = end - nlen
+    let i = start
+    while i <= last {
+        let ok = for j in 0..nlen {
+            if buf[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn uevent_is_drm(packet: [u8]) -> bool {
+    let sub: [u8] = "SUBSYSTEM=drm"
+    let hp: [u8] = "HOTPLUG=1"
+    let n = packet.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = pos
+        while end < n && packet[end] != 0 {
+            end += 1
+        }
+        if end > pos {
+            if slice_eq(packet, pos, end, sub) || slice_contains(packet, pos, end, hp) {
+                return true
+            }
+        }
+        pos = end + 1
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub struct TimeoutFlags {
+    pub any_active: bool
+    pub any_ghost: bool
+    pub need_fast: bool
+}
+
+pub fn compute_timeout_ms(flags: TimeoutFlags) -> i32 {
+    if flags.need_fast {
+        250
+    } else if flags.any_ghost {
+        1500
+    } else if flags.any_active {
+        2000
+    } else {
+        -1
+    }
+}

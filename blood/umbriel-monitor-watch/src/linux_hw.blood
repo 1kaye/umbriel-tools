@@ -1,0 +1,420 @@
+namespace monwatch.linux_hw
+
+pub extern service LinuxSys {
+    fn open_ro(path: [u8]) -> i32 = "mw_open_ro"
+    fn open_rw(path: [u8]) -> i32 = "mw_open_rw"
+    fn close_fd(fd: i32) -> i32 = "mw_close"
+    fn pread_trimmed(fd: i32, mut out: [u8]) -> i32 = "mw_pread_trimmed"
+    fn pread_raw(fd: i32, mut out: [u8]) -> i32 = "mw_pread_raw"
+    fn i2c_read_fd(fd: i32, offset: u8, mut out: [u8]) -> i32 = "mw_i2c_read_fd"
+    fn drm_probe_fd(fd: i32, conn_id: u32) -> i32 = "mw_drm_probe_fd"
+    fn open_uevent_fd() -> i32 = "mw_open_uevent_fd"
+    fn recv_nonblock(fd: i32, mut buf: [u8]) -> i32 = "mw_recv_nonblock"
+    fn open_signalfd() -> i32 = "mw_open_signalfd"
+    fn poll_two(uevent_fd: i32, sig_fd: i32, timeout_ms: i32) -> i32 = "mw_poll_two"
+    fn run_cmd_timeout(argv_nul: [u8], timeout_ms: i32) -> i32 = "mw_run_cmd_timeout"
+    fn sleep_ms(ms: u32) = "mw_sleep_ms"
+    fn readlink(path: [u8], mut out: [u8]) -> i32 = "mw_readlink"
+    fn malloc_trim() = "mw_malloc_trim"
+    fn monotonic_ns() -> i64 = "mw_monotonic_ns"
+}
+
+priv fn bytes_eq_str(buf: [u8], n: u64, expected: str) -> bool {
+    let eb: [u8] = expected
+    if n != eb.len() {
+        return false
+    }
+    for i in 0..n {
+        if buf[i] != eb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_small_sysfs_once(path: str, mut buf: [u8]) -> i32 needs { LinuxSys } {
+    let pb: [u8] = path
+    let fd = LinuxSys.open_ro(pb)
+    if fd < 0 {
+        return -1
+    }
+    let n = LinuxSys.pread_trimmed(fd, mut buf)
+    let _ = LinuxSys.close_fd(fd)
+    n
+}
+
+priv fn read_edid_file(path: str) -> Option<monwatch.types.EdidPrefix> needs { LinuxSys } {
+    let pb: [u8] = path
+    let fd = LinuxSys.open_ro(pb)
+    if fd < 0 {
+        return .None
+    }
+    let buf: [u8; 16] = [0; 16]
+    let n = LinuxSys.pread_raw(fd, mut buf)
+    let _ = LinuxSys.close_fd(fd)
+    if n != 16 {
+        return .None
+    }
+    monwatch.protocol.parse_edid_prefix(buf)
+}
+
+priv fn parse_u32_ascii(buf: [u8], n: u64) -> u32 {
+    let acc: u64 = 0
+    for i in 0..n {
+        let ch = buf[i]
+        if ch < '0' || ch > '9' {
+            return 0
+        }
+        acc = acc * 10 + (ch - '0').to_u64()
+        if acc > 0xffff_ffff {
+            return 0
+        }
+    }
+    acc.to_u32()
+}
+
+priv fn ensure_sysfs_fd(cur_fd: i32, base: str, leaf: str) -> i32 needs { LinuxSys } {
+    if cur_fd >= 0 {
+        return cur_fd
+    }
+    let path = "$base/$leaf"
+    let pb: [u8] = path
+    let fd = LinuxSys.open_ro(pb)
+    if fd < 0 { -1 } else { fd }
+}
+
+priv fn pread_cached_eq(cur_fd: i32, base: str, leaf: str, expected: str) -> (i32, bool) needs { LinuxSys } {
+    let fd = ensure_sysfs_fd(cur_fd, base, leaf)
+    if fd < 0 {
+        return (-1, false)
+    }
+    let buf: [u8; 32] = [0; 32]
+    let n = LinuxSys.pread_trimmed(fd, mut buf)
+    if n < 0 {
+        let _ = LinuxSys.close_fd(fd)
+        let fd2 = ensure_sysfs_fd(-1, base, leaf)
+        if fd2 < 0 {
+            return (-1, false)
+        }
+        let n2 = LinuxSys.pread_trimmed(fd2, mut buf)
+        if n2 < 0 {
+            let _ = LinuxSys.close_fd(fd2)
+            return (-1, false)
+        }
+        return (fd2, bytes_eq_str(buf, n2.to_u64(), expected))
+    }
+    (fd, bytes_eq_str(buf, n.to_u64(), expected))
+}
+
+priv fn pread_cached_dpms_ok(cur_fd: i32, base: str) -> (i32, bool) needs { LinuxSys } {
+    let fd = ensure_sysfs_fd(cur_fd, base, "dpms")
+    if fd < 0 {
+        return (-1, true)
+    }
+    let buf: [u8; 32] = [0; 32]
+    let n = LinuxSys.pread_trimmed(fd, mut buf)
+    if n < 0 {
+        let _ = LinuxSys.close_fd(fd)
+        return (-1, true)
+    }
+    (fd, bytes_eq_str(buf, n.to_u64(), "On"))
+}
+
+priv fn ensure_i2c_fd(mut mon: monwatch.types.ExtMon, bus: i32) -> i32 needs { LinuxSys } {
+    if bus < 0 {
+        return -1
+    }
+    if mon.fd_i2c >= 0 && mon.fd_i2c_bus == bus {
+        return mon.fd_i2c
+    }
+    if mon.fd_i2c >= 0 {
+        let _ = LinuxSys.close_fd(mon.fd_i2c)
+        mon.fd_i2c = -1
+        mon.fd_i2c_bus = -1
+    }
+    let path = "/dev/i2c-$bus"
+    let pb: [u8] = path
+    let fd = LinuxSys.open_rw(pb)
+    if fd >= 0 {
+        mon.fd_i2c = fd
+        mon.fd_i2c_bus = bus
+        return fd
+    }
+    fd
+}
+
+priv fn i2c_read_cached(mut mon: monwatch.types.ExtMon, bus: i32, offset: u8, mut out: [u8]) -> i32 needs { LinuxSys } {
+    let fd = ensure_i2c_fd(mut mon, bus)
+    if fd < 0 {
+        let err = -fd
+        if err == 16 || err == 13 || err == 1 || err == 11 {
+            return -1
+        }
+        return 0
+    }
+    let rc = LinuxSys.i2c_read_fd(fd, offset, mut out)
+    if rc == -2 {
+        let _ = LinuxSys.close_fd(mon.fd_i2c)
+        mon.fd_i2c = -1
+        mon.fd_i2c_bus = -1
+        let fd2 = ensure_i2c_fd(mut mon, bus)
+        if fd2 < 0 {
+            return 0
+        }
+        return LinuxSys.i2c_read_fd(fd2, offset, mut out)
+    }
+    rc
+}
+
+priv fn list_i2c_dir(dir_path: str) -> Vec<i32> needs { std.sys.Fs } {
+    let out = Vec.with_capacity<i32>(8)
+    let entries = try { std.sys.Fs.list(dir_path)? } catch { std.sys.IoError { .. } => return out }
+    for i in 0..entries.len() {
+        let parsed = monwatch.protocol.parse_i2c_bus_name(entries[i].name)
+        if parsed is .Some(bus) {
+            out.push(bus)
+        }
+    }
+    out.sort()
+    out
+}
+
+pub layer LiveHw: monwatch.state_machine.MonitorHw needs { LinuxSys, std.sys.Fs } {
+    fn discover_connectors() -> Vec<monwatch.types.DiscoveredConn> {
+        let out = Vec.with_capacity<monwatch.types.DiscoveredConn>(4)
+        let entries = try { std.sys.Fs.list("/sys/class/drm")? } catch { std.sys.IoError { .. } => return out }
+        for i in 0..entries.len() {
+            let parsed = monwatch.protocol.parse_drm_entry(entries[i].name)
+            let .Some(de) = parsed else { continue }
+            let sys_conn = "/sys/class/drm/${entries[i].name}"
+            let status_buf: [u8; 32] = [0; 32]
+            let sn = read_small_sysfs_once("$sys_conn/status", mut status_buf)
+            if sn <= 0 {
+                continue
+            }
+            let connected = bytes_eq_str(status_buf, sn.to_u64(), "connected")
+
+            let cid_buf: [u8; 32] = [0; 32]
+            let cn = read_small_sysfs_once("$sys_conn/connector_id", mut cid_buf)
+            let conn_id: u32 = if cn > 0 { parse_u32_ascii(cid_buf, cn.to_u64()) } else { 0 }
+
+            let has_edid = false
+            let edid = monwatch.types.EdidPrefix { id_u64: 0 }
+            if connected {
+                let ep = read_edid_file("$sys_conn/edid")
+                if ep is .Some(v) {
+                    has_edid = true
+                    edid = v
+                }
+            }
+
+            let card_path = "/dev/dri/${de.card_name}"
+            out.push(monwatch.types.DiscoveredConn {
+                name: de.conn_name,
+                card_name: de.card_name,
+                card_path,
+                sys_conn,
+                conn_id,
+                connected,
+                has_edid,
+                edid,
+            })
+        }
+        out
+    }
+
+    fn ddc_symlink_bus(sys_conn: str) -> Option<i32> {
+        let path = "$sys_conn/ddc"
+        let pb: [u8] = path
+        let buf: [u8; 256] = [0; 256]
+        let n = LinuxSys.readlink(pb, mut buf)
+        if n <= 0 {
+            return .None
+        }
+        let target = try { std.text.from_utf8_slice(buf[0..n.to_u64()])? } catch { std.Malformed { .. } => return .None }
+        monwatch.protocol.parse_i2c_from_symlink(target)
+    }
+
+    fn gpu_i2c_buses(card_name: str) -> Vec<i32> {
+        list_i2c_dir("/sys/class/drm/$card_name/device")
+    }
+
+    fn all_i2c_buses() -> Vec<i32> {
+        list_i2c_dir("/dev")
+    }
+
+    fn sysfs_is_enabled_and_on(mut mon: monwatch.types.ExtMon) -> bool {
+        let (fd_en, en_ok) = pread_cached_eq(mon.fd_enabled, mon.sys_conn, "enabled", "enabled")
+        mon.fd_enabled = fd_en
+        if !en_ok {
+            return false
+        }
+        let (fd_dp, dp_ok) = pread_cached_dpms_ok(mon.fd_dpms, mon.sys_conn)
+        mon.fd_dpms = fd_dp
+        dp_ok
+    }
+
+    fn sysfs_is_connected(mut mon: monwatch.types.ExtMon) -> bool {
+        let (fd_st, st_ok) = pread_cached_eq(mon.fd_status, mon.sys_conn, "status", "connected")
+        mon.fd_status = fd_st
+        st_ok
+    }
+
+    fn drm_probe(mut mon: monwatch.types.ExtMon) -> monwatch.types.DrmConn {
+        if mon.conn_id == 0 || mon.card_path.is_empty() {
+            return monwatch.types.DrmConn.Error
+        }
+        if mon.fd_card < 0 {
+            let pb: [u8] = mon.card_path
+            let fd = LinuxSys.open_ro(pb)
+            if fd < 0 {
+                return monwatch.types.DrmConn.Error
+            }
+            mon.fd_card = fd
+        }
+        let rc = LinuxSys.drm_probe_fd(mon.fd_card, mon.conn_id)
+        if rc == -2 {
+            let _ = LinuxSys.close_fd(mon.fd_card)
+            mon.fd_card = -1
+            let pb: [u8] = mon.card_path
+            let fd2 = LinuxSys.open_ro(pb)
+            if fd2 < 0 {
+                return monwatch.types.DrmConn.Error
+            }
+            mon.fd_card = fd2
+            return monwatch.types.drm_conn_from_code(LinuxSys.drm_probe_fd(mon.fd_card, mon.conn_id))
+        }
+        monwatch.types.drm_conn_from_code(rc)
+    }
+
+    fn i2c_probe_id4(mut mon: monwatch.types.ExtMon, bus: i32, expected: monwatch.types.EdidPrefix) -> monwatch.types.ProbeResult {
+        let raw4: [u8; 4] = [0; 4]
+        let rc = i2c_read_cached(mut mon, bus, 0x08, mut raw4)
+        if rc == 1 {
+            if monwatch.protocol.edid_matches_id4(expected, raw4) {
+                monwatch.types.ProbeResult.Alive
+            } else {
+                monwatch.types.ProbeResult.Absent
+            }
+        } else if rc == 0 {
+            monwatch.types.ProbeResult.Absent
+        } else {
+            monwatch.types.ProbeResult.Indeterminate
+        }
+    }
+
+    fn i2c_probe_id8(mut mon: monwatch.types.ExtMon, bus: i32, expected: monwatch.types.EdidPrefix) -> monwatch.types.ProbeResult {
+        let raw8: [u8; 8] = [0; 8]
+        let rc = i2c_read_cached(mut mon, bus, 0x08, mut raw8)
+        if rc == 1 {
+            if monwatch.protocol.edid_matches_id8(expected, raw8) {
+                monwatch.types.ProbeResult.Alive
+            } else {
+                monwatch.types.ProbeResult.Absent
+            }
+        } else if rc == 0 {
+            monwatch.types.ProbeResult.Absent
+        } else {
+            monwatch.types.ProbeResult.Indeterminate
+        }
+    }
+
+    fn i2c_probe_header16(mut mon: monwatch.types.ExtMon, bus: i32) -> (monwatch.types.ProbeResult, Option<monwatch.types.EdidPrefix>) {
+        let raw16: [u8; 16] = [0; 16]
+        let rc = i2c_read_cached(mut mon, bus, 0x00, mut raw16)
+        if rc == 1 {
+            let parsed = monwatch.protocol.parse_edid_prefix(raw16)
+            if parsed is .Some(ep) {
+                (monwatch.types.ProbeResult.Alive, .Some(ep))
+            } else {
+                (monwatch.types.ProbeResult.Absent, .None)
+            }
+        } else if rc == 0 {
+            (monwatch.types.ProbeResult.Absent, .None)
+        } else {
+            (monwatch.types.ProbeResult.Indeterminate, .None)
+        }
+    }
+
+    fn close_mon_fds(mut mon: monwatch.types.ExtMon) {
+        if mon.fd_status >= 0 {
+            let _ = LinuxSys.close_fd(mon.fd_status)
+            mon.fd_status = -1
+        }
+        if mon.fd_enabled >= 0 {
+            let _ = LinuxSys.close_fd(mon.fd_enabled)
+            mon.fd_enabled = -1
+        }
+        if mon.fd_dpms >= 0 {
+            let _ = LinuxSys.close_fd(mon.fd_dpms)
+            mon.fd_dpms = -1
+        }
+        if mon.fd_card >= 0 {
+            let _ = LinuxSys.close_fd(mon.fd_card)
+            mon.fd_card = -1
+        }
+        if mon.fd_i2c >= 0 {
+            let _ = LinuxSys.close_fd(mon.fd_i2c)
+            mon.fd_i2c = -1
+            mon.fd_i2c_bus = -1
+        }
+    }
+}
+
+priv fn pack_argv(parts: [str]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(128)
+    for i in 0..parts.len() {
+        b.push_str(parts[i])
+        b.push_byte(0)
+    }
+    b
+}
+
+pub layer LiveCmdRunner: monwatch.state_machine.CmdRunner needs { LinuxSys } {
+    fn kill_wl_mirror() -> i32 {
+        let cmd = pack_argv(["pkill", "-x", "wl-mirror"])
+        LinuxSys.run_cmd_timeout(cmd.view_of(), 3000)
+    }
+
+    fn unset_output_position(name: str) -> i32 {
+        let key = "output.$name.position"
+        let cmd = pack_argv(["umbriel", "config", "unset", key])
+        LinuxSys.run_cmd_timeout(cmd.view_of(), 3000)
+    }
+
+    fn set_output_disabled(name: str) -> i32 {
+        let key = "output.$name.enabled"
+        let cmd = pack_argv(["umbriel", "config", "set", key, "false"])
+        LinuxSys.run_cmd_timeout(cmd.view_of(), 3000)
+    }
+
+    fn unset_output_enabled(name: str) -> i32 {
+        let key = "output.$name.enabled"
+        let cmd = pack_argv(["umbriel", "config", "unset", key])
+        LinuxSys.run_cmd_timeout(cmd.view_of(), 3000)
+    }
+
+    fn sleep_ms(ms: u32) {
+        LinuxSys.sleep_ms(ms)
+    }
+}
+
+pub layer LiveLog: monwatch.state_machine.WatchLog needs { std.sys.Stdio } {
+    fn info(msg: str) {
+        std.sys.Stdio.eprintln("[umbriel-monitor-watch] $msg")
+    }
+}
+
+pub fn drain_drm_uevents(fd: i32, mut buf: [u8]) -> bool needs { LinuxSys } {
+    let saw_drm = false
+    while true {
+        let n = LinuxSys.recv_nonblock(fd, mut buf)
+        if n <= 0 {
+            break
+        }
+        if monwatch.protocol.uevent_is_drm(buf[0..n.to_u64()]) {
+            saw_drm = true
+        }
+    }
+    saw_drm
+}

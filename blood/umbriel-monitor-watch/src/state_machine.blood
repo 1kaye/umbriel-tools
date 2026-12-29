@@ -1,0 +1,362 @@
+namespace monwatch.state_machine
+
+pub service MonitorHw {
+    fn discover_connectors() -> Vec<monwatch.types.DiscoveredConn>
+    fn ddc_symlink_bus(sys_conn: str) -> Option<i32>
+    fn gpu_i2c_buses(card_name: str) -> Vec<i32>
+    fn all_i2c_buses() -> Vec<i32>
+    fn sysfs_is_enabled_and_on(mut mon: monwatch.types.ExtMon) -> bool
+    fn sysfs_is_connected(mut mon: monwatch.types.ExtMon) -> bool
+    fn drm_probe(mut mon: monwatch.types.ExtMon) -> monwatch.types.DrmConn
+    fn i2c_probe_id4(mut mon: monwatch.types.ExtMon, bus: i32, expected: monwatch.types.EdidPrefix) -> monwatch.types.ProbeResult
+    fn i2c_probe_id8(mut mon: monwatch.types.ExtMon, bus: i32, expected: monwatch.types.EdidPrefix) -> monwatch.types.ProbeResult
+    fn i2c_probe_header16(mut mon: monwatch.types.ExtMon, bus: i32) -> (monwatch.types.ProbeResult, Option<monwatch.types.EdidPrefix>)
+    fn close_mon_fds(mut mon: monwatch.types.ExtMon)
+}
+
+pub service CmdRunner {
+    fn kill_wl_mirror() -> i32
+    fn unset_output_position(name: str) -> i32
+    fn set_output_disabled(name: str) -> i32
+    fn unset_output_enabled(name: str) -> i32
+    fn sleep_ms(ms: u32)
+}
+
+pub service WatchLog {
+    fn info(msg: str)
+}
+
+pub struct WatchState {
+    pub mons: Vec<monwatch.types.ExtMon>
+    pub burst_ticks: u32
+}
+
+pub fn watch_state_new() -> WatchState {
+    WatchState {
+        mons: Vec.with_capacity<monwatch.types.ExtMon>(4),
+        burst_ticks: 0,
+    }
+}
+
+priv fn bus_used_by_other(mons: [monwatch.types.ExtMon], self_idx: u64, bus: i32) -> bool {
+    for i in 0..mons.len() {
+        if i != self_idx && mons[i].i2c_bus == bus {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bind_i2c_bus_at(mut st: WatchState, idx: u64) needs { MonitorHw, WatchLog } {
+    if !st.mons[idx].has_edid {
+        return
+    }
+    let expected = st.mons[idx].edid
+    let cur_bus = st.mons[idx].i2c_bus
+    if cur_bus >= 0 {
+        if MonitorHw.i2c_probe_id4(mut st.mons[idx], cur_bus, expected) == monwatch.types.ProbeResult.Alive {
+            st.mons[idx].just_verified_i2c = true
+            return
+        }
+    }
+
+    let ddc = MonitorHw.ddc_symlink_bus(st.mons[idx].sys_conn)
+    if ddc is .Some(bus) {
+        if bus >= 0 && !bus_used_by_other(st.mons, idx, bus) {
+            if MonitorHw.i2c_probe_id8(mut st.mons[idx], bus, expected) == monwatch.types.ProbeResult.Alive {
+                st.mons[idx].i2c_bus = bus
+                st.mons[idx].just_verified_i2c = true
+                WatchLog.info("bound ${st.mons[idx].name} -> /dev/i2c-$bus (conn_id=${st.mons[idx].conn_id}, ddc)")
+                return
+            }
+        }
+    }
+
+    let gpu_buses = MonitorHw.gpu_i2c_buses(st.mons[idx].card_name)
+    for i in 0..gpu_buses.len() {
+        let bus = gpu_buses[i]
+        if bus < 0 || bus_used_by_other(st.mons, idx, bus) {
+            continue
+        }
+        if MonitorHw.i2c_probe_id8(mut st.mons[idx], bus, expected) == monwatch.types.ProbeResult.Alive {
+            st.mons[idx].i2c_bus = bus
+            st.mons[idx].just_verified_i2c = true
+            WatchLog.info("bound ${st.mons[idx].name} -> /dev/i2c-$bus (conn_id=${st.mons[idx].conn_id})")
+            return
+        }
+    }
+
+    let fallback = MonitorHw.all_i2c_buses()
+    for i in 0..fallback.len() {
+        let bus = fallback[i]
+        if bus < 0 || bus_used_by_other(st.mons, idx, bus) {
+            continue
+        }
+        let already_checked = for j in 0..gpu_buses.len() {
+            if gpu_buses[j] == bus {
+                break true
+            }
+        } else {
+            false
+        }
+        if already_checked {
+            continue
+        }
+        let (res, hdr) = MonitorHw.i2c_probe_header16(mut st.mons[idx], bus)
+        if res == monwatch.types.ProbeResult.Alive {
+            if hdr is .Some(found) {
+                if found == expected {
+                    st.mons[idx].i2c_bus = bus
+                    st.mons[idx].just_verified_i2c = true
+                    WatchLog.info("bound ${st.mons[idx].name} -> /dev/i2c-$bus (conn_id=${st.mons[idx].conn_id}, fallback)")
+                    return
+                }
+            }
+        }
+    }
+}
+
+priv fn find_or_add_mon(mut st: WatchState, conn: monwatch.types.DiscoveredConn) -> u64 {
+    for i in 0..st.mons.len() {
+        if st.mons[i].name == conn.name {
+            st.mons[i].card_name = conn.card_name.clone()
+            st.mons[i].card_path = conn.card_path.clone()
+            st.mons[i].sys_conn = conn.sys_conn.clone()
+            st.mons[i].conn_id = conn.conn_id
+            return i
+        }
+    }
+    let idx = st.mons.len()
+    st.mons.push(monwatch.types.ext_mon_from_discovered(conn))
+    idx
+}
+
+pub fn scan_and_bind(mut st: WatchState) needs { MonitorHw, WatchLog } {
+    let found = MonitorHw.discover_connectors()
+    for i in 0..found.len() {
+        let idx = find_or_add_mon(mut st, found[i])
+        st.mons[idx].just_verified_i2c = false
+        if found[i].connected && found[i].has_edid {
+            st.mons[idx].edid = found[i].edid
+            st.mons[idx].has_edid = true
+            bind_i2c_bus_at(mut st, idx)
+        }
+    }
+}
+
+priv fn wait_until_disabled(mut mon: monwatch.types.ExtMon, max_ms: u32) -> bool needs { MonitorHw, CmdRunner } {
+    let elapsed: u32 = 0
+    while elapsed < max_ms {
+        if !MonitorHw.sysfs_is_enabled_and_on(mut mon) {
+            return true
+        }
+        CmdRunner.sleep_ms(25)
+        elapsed += 25
+    }
+    !MonitorHw.sysfs_is_enabled_and_on(mut mon)
+}
+
+priv fn wait_until_enabled(mut mon: monwatch.types.ExtMon, max_ms: u32) -> bool needs { MonitorHw, CmdRunner } {
+    let elapsed: u32 = 0
+    while elapsed < max_ms {
+        if MonitorHw.sysfs_is_enabled_and_on(mut mon) {
+            return true
+        }
+        CmdRunner.sleep_ms(25)
+        elapsed += 25
+    }
+    MonitorHw.sysfs_is_enabled_and_on(mut mon)
+}
+
+pub fn disable_ghost_output(mut mon: monwatch.types.ExtMon) needs { MonitorHw, CmdRunner, WatchLog } {
+    WatchLog.info("ghost disconnect confirmed on ${mon.name} (i2c-${mon.i2c_bus} NACK) — probing DRM & disabling via config")
+    let drm = MonitorHw.drm_probe(mut mon)
+    if drm == monwatch.types.DrmConn.Disconnected {
+        if wait_until_disabled(mut mon, 150) {
+            WatchLog.info("${mon.name} cleared natively by DRM probe")
+            mon.miss_count = 0
+            return
+        }
+    }
+
+    let _ = CmdRunner.kill_wl_mirror()
+    let _ = CmdRunner.unset_output_position(mon.name)
+    let rc = CmdRunner.set_output_disabled(mon.name)
+    WatchLog.info("umbriel config set output.${mon.name}.enabled false -> rc=$rc")
+    mon.ghost_disabled = true
+    mon.miss_count = 0
+    mon.replug_hits = 0
+}
+
+pub fn reenable_output(mut mon: monwatch.types.ExtMon) needs { MonitorHw, CmdRunner, WatchLog } {
+    WatchLog.info("replug detected on ${mon.name} — re-enabling via config unset")
+    let _ = MonitorHw.drm_probe(mut mon)
+    let rc = CmdRunner.unset_output_enabled(mon.name)
+
+    if !wait_until_enabled(mut mon, 250) {
+        let _ = CmdRunner.set_output_disabled(mon.name)
+        CmdRunner.sleep_ms(150)
+        rc = CmdRunner.unset_output_enabled(mon.name)
+        let _ = wait_until_enabled(mut mon, 250)
+    }
+
+    if MonitorHw.sysfs_is_enabled_and_on(mut mon) {
+        WatchLog.info("${mon.name} enabled and active (rc=$rc)")
+        mon.ghost_disabled = false
+        mon.miss_count = 0
+        mon.replug_hits = 0
+    } else {
+        WatchLog.info("${mon.name} still off after re-enable attempt (rc=$rc) — will retry")
+        mon.replug_hits = 0
+    }
+}
+
+pub fn step_tick(mut st: WatchState) -> monwatch.types.TickSummary needs { MonitorHw, CmdRunner, WatchLog } {
+    let any_active = false
+    let any_ghost = false
+    let need_fast = st.burst_ticks > 0
+    let need_rescan = false
+
+    let count = st.mons.len()
+    for i in 0..count {
+        if st.mons[i].ghost_disabled {
+            any_ghost = true
+            if MonitorHw.sysfs_is_enabled_and_on(mut st.mons[i]) {
+                st.mons[i].ghost_disabled = false
+                st.mons[i].replug_hits = 0
+                st.mons[i].miss_count = 0
+                continue
+            }
+            let hit = false
+            let drm = MonitorHw.drm_probe(mut st.mons[i])
+            if st.mons[i].i2c_bus >= 0 {
+                let bus = st.mons[i].i2c_bus
+                let (res, hdr) = MonitorHw.i2c_probe_header16(mut st.mons[i], bus)
+                if res == monwatch.types.ProbeResult.Alive && drm == monwatch.types.DrmConn.Connected {
+                    if hdr is .Some(ep) {
+                        st.mons[i].edid = ep
+                        st.mons[i].has_edid = true
+                        hit = true
+                    }
+                }
+            } else if drm == monwatch.types.DrmConn.Connected {
+                hit = true
+            }
+
+            if hit {
+                st.mons[i].replug_hits += 1
+                need_fast = true
+                if st.mons[i].replug_hits >= 2 {
+                    reenable_output(mut st.mons[i])
+                }
+            } else {
+                st.mons[i].replug_hits = 0
+            }
+            continue
+        }
+
+        if !MonitorHw.sysfs_is_enabled_and_on(mut st.mons[i]) {
+            if st.burst_ticks > 0 && MonitorHw.sysfs_is_connected(mut st.mons[i]) && st.mons[i].i2c_bus >= 0 {
+                let bus = st.mons[i].i2c_bus
+                let (res, hdr) = MonitorHw.i2c_probe_header16(mut st.mons[i], bus)
+                if res == monwatch.types.ProbeResult.Alive && MonitorHw.drm_probe(mut st.mons[i]) == monwatch.types.DrmConn.Connected {
+                    if hdr is .Some(ep) {
+                        st.mons[i].edid = ep
+                        st.mons[i].has_edid = true
+                    }
+                    st.mons[i].ghost_disabled = true
+                    st.mons[i].replug_hits = 1
+                    need_fast = true
+                    continue
+                }
+            }
+            st.mons[i].miss_count = 0
+            continue
+        }
+
+        any_active = true
+        if st.mons[i].i2c_bus < 0 && st.burst_ticks > 0 {
+            need_rescan = true
+        }
+
+        let alive = monwatch.types.ProbeResult.Indeterminate
+        if st.mons[i].i2c_bus >= 0 && st.mons[i].has_edid {
+            let bus = st.mons[i].i2c_bus
+            let expected = st.mons[i].edid
+            alive = MonitorHw.i2c_probe_id4(mut st.mons[i], bus, expected)
+        } else if st.burst_ticks > 0 {
+            let drm = MonitorHw.drm_probe(mut st.mons[i])
+            if drm == monwatch.types.DrmConn.Disconnected {
+                alive = monwatch.types.ProbeResult.Absent
+            } else if drm == monwatch.types.DrmConn.Connected {
+                alive = monwatch.types.ProbeResult.Alive
+            }
+        }
+
+        match alive {
+            .Alive => {
+                st.mons[i].miss_count = 0
+            }
+            .Absent => {
+                st.mons[i].miss_count += 1
+                need_fast = true
+                if st.mons[i].miss_count >= 3 {
+                    disable_ghost_output(mut st.mons[i])
+                    any_ghost = true
+                }
+            }
+            .Indeterminate => {}
+        }
+    }
+
+    if need_rescan {
+        scan_and_bind(mut st)
+    }
+
+    if st.burst_ticks > 0 {
+        st.burst_ticks -= 1
+    }
+
+    let timeout_ms = monwatch.protocol.compute_timeout_ms(monwatch.protocol.TimeoutFlags {
+        any_active,
+        any_ghost,
+        need_fast,
+    })
+    monwatch.types.TickSummary { any_active, any_ghost, need_fast, timeout_ms }
+}
+
+pub fn probe_all(mut st: WatchState) -> Vec<monwatch.types.ProbeReport> needs { MonitorHw, WatchLog } {
+    scan_and_bind(mut st)
+    let out = Vec.with_capacity<monwatch.types.ProbeReport>(st.mons.len())
+    for i in 0..st.mons.len() {
+        let drm = MonitorHw.drm_probe(mut st.mons[i])
+        let i2c_code: i32 = if st.mons[i].just_verified_i2c {
+            1
+        } else if st.mons[i].i2c_bus >= 0 && st.mons[i].has_edid {
+            let bus = st.mons[i].i2c_bus
+            let expected = st.mons[i].edid
+            monwatch.types.probe_result_to_code(MonitorHw.i2c_probe_id4(mut st.mons[i], bus, expected))
+        } else {
+            -1
+        }
+        let conn = MonitorHw.sysfs_is_connected(mut st.mons[i])
+        let en_on = MonitorHw.sysfs_is_enabled_and_on(mut st.mons[i])
+        out.push(monwatch.types.ProbeReport {
+            name: st.mons[i].name.clone(),
+            card: st.mons[i].card_path.clone(),
+            conn_id: st.mons[i].conn_id,
+            sysfs_conn: conn,
+            enabled_on: en_on,
+            i2c_bus: st.mons[i].i2c_bus,
+            i2c_edid: i2c_code,
+            drm_conn: monwatch.types.drm_conn_to_code(drm),
+        })
+    }
+    out
+}
+
+pub fn close_all_fds(mut st: WatchState) needs { MonitorHw } {
+    for i in 0..st.mons.len() {
+        MonitorHw.close_mon_fds(mut st.mons[i])
+    }
+}

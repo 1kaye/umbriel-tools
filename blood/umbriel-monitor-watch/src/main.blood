@@ -1,0 +1,222 @@
+namespace monwatch.main
+
+priv fn run_probe_mode(json_mode: bool) -> u8 needs { monwatch.state_machine.MonitorHw, monwatch.state_machine.WatchLog, std.sys.Stdio } fails { std.sys.IoError } {
+    let st = monwatch.state_machine.watch_state_new()
+    defer monwatch.state_machine.close_all_fds(mut st)
+    let reports = monwatch.state_machine.probe_all(mut st)
+
+    if json_mode {
+        let out = std.json.encode(reports)
+        let line = "$out\n"
+        let b: [u8] = line
+        std.sys.Stdio.write_out(b)?
+        return 0
+    }
+
+    if reports.len() == 0 {
+        let msg: [u8] = "no external DRM connectors found\n"
+        std.sys.Stdio.write_out(msg)?
+        return 0
+    }
+
+    for i in 0..reports.len() {
+        let r = reports[i]
+        let sc: u8 = if r.sysfs_conn { 1 } else { 0 }
+        let eo: u8 = if r.enabled_on { 1 } else { 0 }
+        let line = "${r.name} card=${r.card} conn_id=${r.conn_id} sysfs_conn=$sc enabled_on=$eo i2c_bus=${r.i2c_bus} i2c_edid=${r.i2c_edid} drm_conn=${r.drm_conn}\n"
+        let b: [u8] = line
+        std.sys.Stdio.write_out(b)?
+    }
+    0
+}
+
+priv fn run_bench_live(iters: u64) -> u8 needs { monwatch.linux_hw.LinuxSys, monwatch.state_machine.MonitorHw, monwatch.state_machine.CmdRunner, monwatch.state_machine.WatchLog, std.sys.Stdio } fails { std.sys.IoError } {
+    let st = monwatch.state_machine.watch_state_new()
+    defer monwatch.state_machine.close_all_fds(mut st)
+    monwatch.state_machine.scan_and_bind(mut st)
+    let _ = monwatch.state_machine.step_tick(mut st)
+
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let c0 = std.perf.buffer_copies()
+    let t0 = monwatch.linux_hw.LinuxSys.monotonic_ns()
+
+    for _ in 0..iters {
+        let _ = monwatch.state_machine.step_tick(mut st)
+    }
+
+    let dt_ns = monwatch.linux_hw.LinuxSys.monotonic_ns() - t0
+    let allocs = std.perf.heap_allocs() - a0
+    let bytes = std.perf.heap_bytes() - b0
+    let copies = std.perf.buffer_copies() - c0
+    let per_tick_us = if iters > 0 { (dt_ns / iters.to_i64()) / 1000 } else { 0 }
+    let total_ms = dt_ns / 1_000_000
+
+    let line = "bench_live iters=$iters total_ms=$total_ms per_tick_us=$per_tick_us heap_allocs=$allocs heap_bytes=$bytes buf_copies=$copies\n"
+    let out: [u8] = line
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+priv fn run_bench_sysfs(iters: u64) -> u8 needs { monwatch.linux_hw.LinuxSys, monwatch.state_machine.MonitorHw, monwatch.state_machine.WatchLog, std.sys.Stdio } fails { std.sys.IoError } {
+    let st = monwatch.state_machine.watch_state_new()
+    defer monwatch.state_machine.close_all_fds(mut st)
+    monwatch.state_machine.scan_and_bind(mut st)
+    if st.mons.len() == 0 {
+        let msg: [u8] = "no external DRM connectors found\n"
+        std.sys.Stdio.write_out(msg)?
+        return 1
+    }
+    let _ = monwatch.state_machine.MonitorHw.sysfs_is_enabled_and_on(mut st.mons[0])
+    let _ = monwatch.state_machine.MonitorHw.sysfs_is_connected(mut st.mons[0])
+
+    let a0 = std.perf.heap_allocs()
+    let t0 = monwatch.linux_hw.LinuxSys.monotonic_ns()
+    let ok_count: u64 = 0
+    for _ in 0..iters {
+        if monwatch.state_machine.MonitorHw.sysfs_is_enabled_and_on(mut st.mons[0]) {
+            ok_count += 1
+        }
+        if monwatch.state_machine.MonitorHw.sysfs_is_connected(mut st.mons[0]) {
+            ok_count += 1
+        }
+    }
+    let dt_ns = monwatch.linux_hw.LinuxSys.monotonic_ns() - t0
+    let allocs = std.perf.heap_allocs() - a0
+    let per_iter_ns = if iters > 0 { dt_ns / iters.to_i64() } else { 0 }
+    let line = "bench_sysfs iters=$iters ok=$ok_count total_us=${dt_ns / 1000} per_iter_ns=$per_iter_ns heap_allocs=$allocs\n"
+    let out: [u8] = line
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+priv fn run_bench_cmd(iters: u64) -> u8 needs { monwatch.linux_hw.LinuxSys, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.bytes.Bytes.with_capacity(16)
+    cmd.push_str("true")
+    cmd.push_byte(0)
+    let t0 = monwatch.linux_hw.LinuxSys.monotonic_ns()
+    let ok: u64 = 0
+    for _ in 0..iters {
+        if monwatch.linux_hw.LinuxSys.run_cmd_timeout(cmd.view_of(), 3000) == 0 {
+            ok += 1
+        }
+    }
+    let dt_ns = monwatch.linux_hw.LinuxSys.monotonic_ns() - t0
+    let per_cmd_us = if iters > 0 { (dt_ns / iters.to_i64()) / 1000 } else { 0 }
+    let line = "bench_cmd iters=$iters ok=$ok total_us=${dt_ns / 1000} per_cmd_us=$per_cmd_us\n"
+    let out: [u8] = line
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+priv fn run_daemon() -> u8 needs { monwatch.linux_hw.LinuxSys, monwatch.state_machine.MonitorHw, monwatch.state_machine.CmdRunner, monwatch.state_machine.WatchLog } {
+    let sig_fd = monwatch.linux_hw.LinuxSys.open_signalfd()
+    defer monwatch.linux_hw.LinuxSys.close_fd(sig_fd)
+
+    let uevent_fd = monwatch.linux_hw.LinuxSys.open_uevent_fd()
+    defer monwatch.linux_hw.LinuxSys.close_fd(uevent_fd)
+
+    let st = monwatch.state_machine.watch_state_new()
+    defer monwatch.state_machine.close_all_fds(mut st)
+
+    monwatch.state_machine.scan_and_bind(mut st)
+    monwatch.state_machine.WatchLog.info("started (uevent_fd=$uevent_fd, sig_fd=$sig_fd, blood-v0.0.25)")
+    monwatch.linux_hw.LinuxSys.malloc_trim()
+
+    let uevent_buf: [u8; 4096] = [0; 4096]
+
+    while true {
+        let summary = monwatch.state_machine.step_tick(mut st)
+        let ev = monwatch.linux_hw.LinuxSys.poll_two(uevent_fd, sig_fd, summary.timeout_ms)
+        if ev < 0 || (ev & 2) != 0 {
+            break
+        }
+        if (ev & 1) != 0 {
+            if monwatch.linux_hw.drain_drm_uevents(uevent_fd, mut uevent_buf) {
+                monwatch.state_machine.scan_and_bind(mut st)
+                st.burst_ticks = 6
+            }
+        }
+    }
+
+    monwatch.state_machine.WatchLog.info("stopped")
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, monwatch.linux_hw.LinuxSys, monwatch.linux_hw.LiveHw, monwatch.linux_hw.LiveCmdRunner, monwatch.linux_hw.LiveLog } {
+        let args = std.os.args()
+        if args.len() > 0 {
+            let cmd = args[0]
+            if cmd == "--probe" {
+                let json_mode = args.len() > 1 && args[1] == "--json"
+                return try { run_probe_mode(json_mode)? } catch { std.sys.IoError { .. } => 1 }
+            }
+            if cmd == "--bench-live" {
+                let n: u64 = if args.len() > 1 {
+                    try { std.num.parse_u64(args[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 20 }
+                } else {
+                    20
+                }
+                return try { run_bench_live(n)? } catch { std.sys.IoError { .. } => 1 }
+            }
+            if cmd == "--bench-sysfs" {
+                let n: u64 = if args.len() > 1 {
+                    try { std.num.parse_u64(args[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 1000 }
+                } else {
+                    1000
+                }
+                return try { run_bench_sysfs(n)? } catch { std.sys.IoError { .. } => 1 }
+            }
+            if cmd == "--bench-cmd" {
+                let n: u64 = if args.len() > 1 {
+                    try { std.num.parse_u64(args[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 20 }
+                } else {
+                    20
+                }
+                return try { run_bench_cmd(n)? } catch { std.sys.IoError { .. } => 1 }
+            }
+            if cmd == "--help" || cmd == "-h" {
+                let help: [u8] = "Usage: umbriel-monitor-watch [--probe [--json]] [--bench-live N] [--bench-sysfs N] [--bench-cmd N]\n"
+                return try { std.sys.Stdio.write_out(help)?; 0 } catch { std.sys.IoError { .. } => 1 }
+            }
+        }
+        run_daemon()
+    }
+}
+
+pub fn bench_uevent_parse(mut b: std.perf.Bencher) -> u64 {
+    let pkt: [u8] = "change@/devices/pci0000:00/drm/card0\0ACTION=change\0DEVPATH=/devices/pci0000:00/drm/card0\0SUBSYSTEM=drm\0HOTPLUG=1\0SEQNUM=9912\0"
+    let acc: u64 = 0
+    while b.step() {
+        if monwatch.protocol.uevent_is_drm(pkt) {
+            acc += 1
+        }
+    }
+    acc
+}
+
+pub fn bench_edid_prefix_parse(mut b: std.perf.Bencher) -> u64 {
+    let raw: [u8; 16] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x05, 0x2f, 0x81, 0x09, 0x01, 0x00, 0x00, 0x00]
+    let acc: u64 = 0
+    while b.step() {
+        let p = monwatch.protocol.parse_edid_prefix(raw)
+        if p is .Some(ep) {
+            acc = acc.wrapping_add(ep.id_u64)
+        }
+    }
+    acc
+}
+
+pub fn bench_bus_and_drm_name(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        if monwatch.protocol.parse_i2c_bus_name("i2c-6") is .Some(bus) {
+            acc += bus.to_u64()
+        }
+        if monwatch.protocol.parse_drm_entry("card0-HDMI-A-1") is .Some(_) {
+            acc += 1
+        }
+    }
+    acc
+}
